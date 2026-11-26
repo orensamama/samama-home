@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useMemo, useRef, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, ExternalLink, FileUp, Pencil, Plus, Search, X, Zap } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, ExternalLink, FileUp, Pencil, Plus, Share2, X, Zap } from "lucide-react";
 import type { PostgrestError } from "@supabase/supabase-js";
 import PageHeader from "@/components/PageHeader";
 import ErrorBanner from "@/components/ErrorBanner";
@@ -12,7 +12,9 @@ import MonthlyAnalytics from "@/components/MonthlyAnalytics";
 import QuickTapModal from "@/components/QuickTapModal";
 import TransactionActions from "@/components/TransactionActions";
 import ImportTransactionsPanel from "@/components/ImportTransactionsPanel";
-import CategoryMultiSelect from "@/components/CategoryMultiSelect";
+import TransactionFilterBar from "@/components/TransactionFilterBar";
+import FilteredSummary from "@/components/FilteredSummary";
+import ExportShareModal from "@/components/ExportShareModal";
 import SetupSqlButton from "@/components/SetupSqlButton";
 import ExpenseFormModal from "@/components/ExpenseFormModal";
 import StoreMappingsPanel from "@/components/StoreMappingsPanel";
@@ -26,6 +28,8 @@ import {
   upsertMerchant,
 } from "@/lib/budgetActions";
 import { useOptimisticRows } from "@/lib/useOptimisticRows";
+import { EMPTY_FILTERS, expenseName, filterExpenses, hasActiveFilters, periodLabel, summarizeExpenses, type TxFilters } from "@/lib/budgetFilters";
+import { buildReport, type ReportData } from "@/lib/reportData";
 import { supabase } from "@/lib/supabaseClient";
 import { friendlyErrorMessage, logSupabaseError } from "@/lib/supabaseErrors";
 import { formatCurrency, formatDate } from "@/lib/familyData";
@@ -64,12 +68,13 @@ export default function BudgetPage() {
 
   const [monthOffset, setMonthOffset] = useState(0);
   const [manage, setManage] = useState(false);
-  const [txSearch, setTxSearch] = useState("");
-  const [txCategories, setTxCategories] = useState<string[]>([]);
-  const [txStore, setTxStore] = useState(""); // normalized store key, "" = all stores
+  // One filter object (period, type, categories, shops, free text) drives the summary, the breakdowns,
+  // the transaction list and the exports.
+  const [filters, setFilters] = useState<TxFilters>(EMPTY_FILTERS);
+  // The report being exported / shared: a snapshot of what the filters show at the moment it was opened.
+  const [exportData, setExportData] = useState<ReportData | null>(null);
   const [showFavoritesSql, setShowFavoritesSql] = useState(false);
   const transactionsRef = useRef<HTMLDivElement>(null);
-  const [txAllMonths, setTxAllMonths] = useState(false);
   // How many transactions are shown; resets to a page whenever the list's scope changes.
   const [txLimit, setTxLimit] = useState({ key: "", count: TRANSACTIONS_PAGE });
   const [showForm, setShowForm] = useState(false);
@@ -91,19 +96,16 @@ export default function BudgetPage() {
     [categories.rows]
   );
 
-  // Transactions list: the viewed month (or all of them), narrowed by a free-text
-  // search, one store, and any number of categories.
-  const searchText = txSearch.trim().toLowerCase();
-  const filtersActive = searchText !== "" || txCategories.length > 0 || txStore !== "";
+  // Everything below derives from `filters`, so the cards, breakdowns, list and exports always agree.
+  // Shops offered in the picker: those seen in the chosen period (most used first).
   const inScope = useMemo(
-    () => expenses.filter((expense) => txAllMonths || expense.date.startsWith(monthKey)),
-    [expenses, monthKey, txAllMonths]
+    () => filterExpenses(expenses, categoryById, { ...EMPTY_FILTERS, scope: filters.scope, from: filters.from, to: filters.to }, monthKey),
+    [expenses, categoryById, monthKey, filters.scope, filters.from, filters.to]
   );
-  // Stores seen in the current scope (most used first) for the store dropdown.
   const storeOptions = useMemo(() => {
     const byKey = new Map<string, { name: string; count: number }>();
     for (const expense of inScope) {
-      const name = (expense.store || expense.title || "").trim();
+      const name = expenseName(expense);
       const key = normalizeStoreKey(name);
       if (!key) continue;
       const entry = byKey.get(key);
@@ -115,29 +117,18 @@ export default function BudgetPage() {
     );
   }, [inScope]);
   const filteredExpenses = useMemo(
-    () =>
-      inScope.filter((expense) => {
-        if (txCategories.length > 0 && !(expense.category_id && txCategories.includes(expense.category_id))) return false;
-        const name = expense.store || expense.title || "";
-        if (txStore && normalizeStoreKey(name) !== txStore) return false;
-        if (searchText && !name.toLowerCase().includes(searchText)) return false;
-        return true;
-      }),
-    [inScope, txCategories, txStore, searchText]
+    () => filterExpenses(expenses, categoryById, filters, monthKey),
+    [expenses, categoryById, filters, monthKey]
   );
-  // Money out and money in are totalled separately (income is never subtracted).
-  const filteredTotals = useMemo(() => {
-    let out = 0;
-    let incoming = 0;
-    for (const expense of filteredExpenses) {
-      if (expense.amount_pending) continue;
-      const amount = Number(expense.amount) || 0;
-      if (expense.category_id && categoryById.get(expense.category_id)?.kind === "income") incoming += amount;
-      else out += amount;
-    }
-    return { out, incoming };
-  }, [filteredExpenses, categoryById]);
-  const txKey = `${monthKey}|${txAllMonths}|${txCategories.join(",")}|${txStore}|${searchText}`;
+  const filteredSummary = useMemo(() => summarizeExpenses(filteredExpenses, categoryById), [filteredExpenses, categoryById]);
+  // The month report ("סיכום ומיצוי חודשי") reads the same movements, narrowed by everything except the
+  // period (it has its own month logic).
+  const analyticsExpenses = useMemo(
+    () => filterExpenses(expenses, categoryById, filters, monthKey, { ignoreDate: true }),
+    [expenses, categoryById, filters, monthKey]
+  );
+  const period = periodLabel(filters, monthKey);
+  const txKey = `${monthKey}|${JSON.stringify(filters)}`;
   const txCount = txLimit.key === txKey ? txLimit.count : TRANSACTIONS_PAGE;
   const visibleTransactions = filteredExpenses.slice(0, txCount);
   const hiddenTransactions = filteredExpenses.length - visibleTransactions.length;
@@ -149,9 +140,12 @@ export default function BudgetPage() {
   // Tapping a category row filters the transactions to it (tap again to clear)
   // and brings the list into view.
   const handleFilterCategory = useCallback((id: string) => {
-    setTxCategories((current) => (current.length === 1 && current[0] === id ? [] : [id]));
-    setTxStore("");
-    setTxSearch("");
+    setFilters((current) => ({
+      ...current,
+      categories: current.categories.length === 1 && current.categories[0] === id ? [] : [id],
+      stores: [],
+      text: "",
+    }));
     requestAnimationFrame(() => transactionsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
   }, []);
 
@@ -458,6 +452,12 @@ export default function BudgetPage() {
     [refetchMerchants, reportMerchantError]
   );
 
+  // The report behind every export and share link: exactly the movements the filters show.
+  function exportReport() {
+    const storeNameByKey = new Map(storeOptions.map((option) => [option.key, option.name]));
+    return buildReport({ expenses: filteredExpenses, categoryById, filters, monthKey, storeNameByKey });
+  }
+
   const stat = (label: string, value: number, sub?: string) => (
     <div className="px-2 text-center">
       <p className="text-[11px] text-stone-400 dark:text-stone-500">{label}</p>
@@ -608,7 +608,7 @@ export default function BudgetPage() {
               key={kind}
               kind={kind}
               defaultOpen={kind === "variable"}
-              selectedIds={txCategories}
+              selectedIds={filters.categories}
               onFilterCategory={handleFilterCategory}
               categories={categories.rows.filter((category) => category.kind === kind)}
               statuses={summary.statuses}
@@ -634,7 +634,7 @@ export default function BudgetPage() {
         )}
 
         {categories.rows.length > 0 && (
-          <MonthlyAnalytics categories={categories.rows} expenses={expenses} monthKey={monthKey} overrides={overrides} />
+          <MonthlyAnalytics categories={categories.rows} expenses={analyticsExpenses} monthKey={monthKey} overrides={overrides} />
         )}
 
         <StoreMappingsPanel
@@ -647,114 +647,36 @@ export default function BudgetPage() {
           onToggleFavorite={handleToggleFavorite}
         />
 
-        {/* Transactions of the viewed month: tap one to edit or delete it */}
+        {/* Data view: filters -> live summary -> transactions. Everything below reacts to the filters. */}
         <div ref={transactionsRef} className="flex scroll-mt-16 flex-col gap-2">
-          <h2 className="text-sm font-bold text-stone-700 dark:text-stone-200">
-            תנועות{filteredExpenses.length > 0 ? ` (${filteredExpenses.length})` : ""}
-          </h2>
-
-          {/* Search / pick a store, pick one or several categories, optionally across all months */}
-          <div className="flex flex-col gap-2 rounded-2xl border border-amber-100 bg-white p-2.5 dark:border-amber-950/30 dark:bg-stone-900">
-            <div className="relative">
-              <Search className="pointer-events-none absolute start-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-stone-400" />
-              <input
-                type="search"
-                value={txSearch}
-                onChange={(event) => setTxSearch(event.target.value)}
-                placeholder="חיפוש לפי חנות (רמי לוי, בום...)"
-                aria-label="חיפוש תנועות לפי שם חנות"
-                className="w-full rounded-xl border border-amber-200 bg-white py-2 pe-3 ps-8 text-sm text-stone-700 outline-none focus:border-amber-400 dark:border-amber-900/50 dark:bg-stone-950 dark:text-stone-200"
-              />
-            </div>
-            <div className="grid grid-cols-2 items-start gap-2">
-              <select
-                value={txStore}
-                onChange={(event) => setTxStore(event.target.value)}
-                aria-label="סינון לפי חנות"
-                className="w-full rounded-xl border border-amber-200 bg-white px-2 py-2 text-sm text-stone-700 outline-none focus:border-amber-400 dark:border-amber-900/50 dark:bg-stone-950 dark:text-stone-200"
-              >
-                <option value="">כל החנויות</option>
-                {storeOptions.map((option) => (
-                  <option key={option.key} value={option.key}>
-                    {option.name} ({option.count})
-                  </option>
-                ))}
-                {txStore && !storeOptions.some((option) => option.key === txStore) && (
-                  <option value={txStore}>{txStore}</option>
-                )}
-              </select>
-              <CategoryMultiSelect
-                categories={categories.rows}
-                selected={txCategories}
-                onChange={setTxCategories}
-                className="w-full rounded-xl border border-amber-200 bg-white px-2 py-2 text-sm text-stone-700 dark:border-amber-900/50 dark:bg-stone-950 dark:text-stone-200"
-              />
-            </div>
-
-            {txCategories.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {txCategories.map((id) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setTxCategories((current) => current.filter((value) => value !== id))}
-                    aria-label={`הסרת ${categoryById.get(id)?.name ?? "קטגוריה"} מהסינון`}
-                    className="flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
-                  >
-                    {categoryById.get(id)?.name ?? "קטגוריה"}
-                    <X className="h-3 w-3" />
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <label className="flex cursor-pointer items-center gap-1.5 text-stone-500 dark:text-stone-400">
-                <input type="checkbox" checked={txAllMonths} onChange={(event) => setTxAllMonths(event.target.checked)} />
-                כל החודשים
-              </label>
-              {filtersActive && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTxSearch("");
-                    setTxCategories([]);
-                    setTxStore("");
-                  }}
-                  className="flex items-center gap-0.5 font-medium text-amber-600 hover:underline dark:text-amber-400"
-                >
-                  <X className="h-3 w-3" />
-                  נקה סינון
-                </button>
-              )}
-            </div>
-            {filtersActive && (
-              <div className="flex flex-col gap-0.5 rounded-xl bg-amber-50 px-3 py-2 text-sm dark:bg-amber-950/20">
-                {(filteredTotals.out > 0 || filteredTotals.incoming === 0) && (
-                  <div className="flex items-center justify-between">
-                    <span className="text-amber-800 dark:text-amber-300">
-                      סה״כ הוצאות · {filteredExpenses.length} תנועות
-                    </span>
-                    <span className="font-bold tabular-nums text-amber-900 dark:text-amber-200">
-                      {formatCurrency(filteredTotals.out)}
-                    </span>
-                  </div>
-                )}
-                {filteredTotals.incoming > 0 && (
-                  <div className="flex items-center justify-between">
-                    <span className="text-emerald-800 dark:text-emerald-300">סה״כ הכנסות</span>
-                    <span className="font-bold tabular-nums text-emerald-800 dark:text-emerald-300">
-                      +{formatCurrency(filteredTotals.incoming)}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-stone-700 dark:text-stone-200">
+              תנועות{filteredExpenses.length > 0 ? ` (${filteredExpenses.length})` : ""}
+            </h2>
+            <button
+              type="button"
+              onClick={() => setExportData(exportReport())}
+              className="flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-amber-700 transition active:scale-95 hover:bg-amber-50 dark:border-amber-800 dark:bg-stone-900 dark:text-amber-400 dark:hover:bg-stone-800"
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              ייצוא ושיתוף
+            </button>
           </div>
+
+          <TransactionFilterBar
+            filters={filters}
+            onChange={setFilters}
+            monthKey={monthKey}
+            monthLabel={formatMonthKey(monthKey)}
+            categories={categories.rows}
+            storeOptions={storeOptions}
+          />
+
+          <FilteredSummary summary={filteredSummary} periodLabel={period} />
 
           {filteredExpenses.length === 0 ? (
             <p className="rounded-2xl border border-dashed border-amber-200 p-5 text-center text-sm text-stone-400 dark:border-amber-900/40 dark:text-stone-500">
-              {filtersActive ? "לא נמצאו תנועות שמתאימות לסינון" : txAllMonths ? "אין תנועות" : "אין תנועות החודש"}
+              {hasActiveFilters(filters) ? "לא נמצאו תנועות שמתאימות לסינון" : filters.scope === "all" ? "אין תנועות" : "אין תנועות בתקופה הזו"}
             </p>
           ) : (
             <ul className="divide-y divide-stone-100 overflow-hidden rounded-2xl border border-amber-100 bg-white dark:divide-stone-800 dark:border-amber-950/30 dark:bg-stone-900">
@@ -864,6 +786,8 @@ export default function BudgetPage() {
           onMerchantsChanged={refetchMerchants}
         />
       )}
+
+      {exportData && <ExportShareModal report={exportData} onClose={() => setExportData(null)} />}
 
       {showImport && (
         <ImportTransactionsPanel

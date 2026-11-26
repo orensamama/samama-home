@@ -15,6 +15,9 @@ const NAV_ITEMS = [
 export default function BottomNav() {
   const pathname = usePathname();
 
+  // A shared report link is a stand-alone page for people outside the family: no app navigation.
+  if (pathname.startsWith("/share/")) return null;
+
   return (
     <nav
       // pb-safe: keeps the buttons clear of the iPhone home indicator.

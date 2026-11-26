@@ -31,6 +31,7 @@ function isStaticAsset(url) {
   return (
     url.pathname.startsWith("/_next/static/") ||
     url.pathname.startsWith("/icons/") ||
+    url.pathname.startsWith("/fonts/") ||
     url.pathname === "/manifest.json" ||
     url.pathname === "/family.jpg"
   );
@@ -67,6 +68,9 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+
+  // Shared report links show live, revocable data: never cache them.
+  if (url.pathname.startsWith("/share/")) return;
 
   if (isStaticAsset(url)) {
     event.respondWith(cacheFirst(event.request, STATIC_CACHE));

@@ -25,6 +25,29 @@ Until these exist the workflow only prints a warning and skips (it never fails
 the push). After adding them, run the workflow once from the Actions tab
 ("Run workflow") to apply anything pending.
 
+### Or: one tap inside the app
+
+Wherever the app notices something missing in the database (for example the share-link tables) it shows the
+**"עדכון אוטומטי של מסד הנתונים"** button. It POSTs `/api/maintenance/migrate`, which runs the bundled idempotent
+setup SQL (`src/lib/generated/setupSql.ts`, regenerate with `npm run sync:setup-sql`) through Supabase's Management
+API. It needs one server-side variable, set once in Vercel (Settings → Environment Variables) and redeployed:
+
+| Variable | Where to find it |
+| --- | --- |
+| `SUPABASE_ACCESS_TOKEN` | https://supabase.com/dashboard/account/tokens (the same token as the GitHub secret) |
+
+The project reference is taken from `NEXT_PUBLIC_SUPABASE_URL`. The route only ever runs the SQL that ships inside
+the app, only for requests from the app's own origin, and is rate limited. Without the variable it answers 503 and
+the button explains this step; "העתק SQL ידני" (paste into the SQL Editor) always remains as the manual fallback.
+
+## Shared report links (migration 0027)
+
+`shared_reports` holds frozen snapshots behind `/share/<token>`. RLS is on with a deny-all policy and the anon role
+has no table privileges: the browser can only call four `SECURITY DEFINER` functions
+(`create_shared_report`, `get_shared_report`, `shared_report_statuses`, `revoke_shared_report`), each of which needs the
+random 64-hex token. The deny-all policy is deliberate: migration 0025's sweep gives any table without a policy an
+"anon full access" policy whenever it is re-run.
+
 ## Legacy migrations 0001–0011 are frozen
 
 They were applied by hand before the CLI was set up, and some of them
